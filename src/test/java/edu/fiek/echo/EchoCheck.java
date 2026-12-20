@@ -6,6 +6,7 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -43,6 +44,7 @@ public class EchoCheck {
         runTest("Two clients", () -> testTwoClients(port, false));
         runTest("Three concurrent clients", () -> testConcurrentClients(port, 3));
         runTest("Ten concurrent clients", () -> testConcurrentClients(port, 10));
+        runTest("Large data transfer", () -> testLargeDataTransfer(port));
 
         System.out.printf("%nTests passed: %d/%d%n", passed, total);
         if (passed != total) System.exit(1);
@@ -167,6 +169,17 @@ public class EchoCheck {
             throws IOException, InterruptedException {
         latch.countDown();
         if (!latch.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) throw new IOException(message);
+    }
+
+    private static void testLargeDataTransfer(int port) throws IOException {
+        byte[] data = new byte[100 * 1024];
+        // Me të njëjtën farë marrim të njëjtat të dhëna binare në çdo ekzekutim.
+        new Random(429).nextBytes(data);
+        try (Socket socket = new Socket()) {
+            connect(socket, port);
+            echo(socket, data);
+            finish(socket);
+        }
     }
 
     private static void connect(Socket socket, int port) throws IOException {
