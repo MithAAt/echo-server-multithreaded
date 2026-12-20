@@ -4,18 +4,98 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.time.Duration;
 import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 // Ekzekutohet si program Java me serverin aktiv në të njëjtin modalitet.
 public class EchoCheck {
     private static final int TIMEOUT_MS = 3000;
 
-    public static void main(String[] args) throws IOException {
+    private static int passed;
+    private static int total;
+
+    @FunctionalInterface
+    private interface Check {
+        void run() throws IOException, InterruptedException;
+    }
+
+    public static void main(String[] args) {
         boolean single = args.length > 0 && args[0].equals("single");
         int port = args.length > 1 ? Integer.parseInt(args[1]) : 6017;
 
-        testTwoClients(port, single);
-        System.out.println("PASS " + (single ? "single" : "multi") + " 10240 bytes");
+        if (single) {
+            try {
+                runAndWait(() -> testTwoClients(port, true));
+                System.out.println("PASS single 10240 bytes");
+            } catch (Exception e) {
+                System.out.println("[FAIL] Two clients (single) - " + e.getMessage());
+                System.exit(1);
+            }
+            return;
+        }
+
+        passed = 0;
+        total = 0;
+        System.out.println("========== ECHO SERVER TESTS ==========\n");
+        runTest("Two clients", () -> testTwoClients(port, false));
+        runTest("Three concurrent clients", () -> testConcurrentClients(port, 3));
+        runTest("Ten concurrent clients", () -> testConcurrentClients(port, 10));
+
+        System.out.printf("%nTests passed: %d/%d%n", passed, total);
+        if (passed != total) System.exit(1);
+    }
+
+    private static void runTest(String name, Check test) {
+        total++;
+        try {
+            runAndWait(test);
+            passed++;
+            System.out.println("[PASS] " + name);
+        } catch (Exception e) {
+            System.out.println("[FAIL] " + name + " - " + e.getMessage());
+        }
+    }
+
+    // I vendosim kufi kohor edhe shkrimit në socket, sepse SO_TIMEOUT vlen vetëm për lexim.
+    private static void runAndWait(Check... checks) throws IOException, InterruptedException {
+        Thread[] workers = new Thread[checks.length];
+        var failure = new AtomicReference<IOException>();
+        try {
+            for (int i = 0; i < checks.length; i++) {
+                Check check = checks[i];
+                int id = i + 1;
+                workers[i] = Thread.ofVirtual().start(() -> {
+                    try {
+                        check.run();
+                    } catch (Throwable error) {
+                        // Ruajmë vetëm gabimin e parë, edhe kur dështojnë disa klientë.
+                        String label = checks.length == 1 ? "" : "Klienti " + id + " - ";
+                        String reason = error.getMessage() == null ? error.toString() : error.getMessage();
+                        failure.compareAndSet(null, new IOException(label + reason, error));
+                    }
+                });
+            }
+
+            for (Thread worker : workers) {
+                if (!worker.join(Duration.ofSeconds(10))) {
+                    throw new IOException("U tejkalua koha e pritjes për thread-in");
+                }
+            }
+            if (failure.get() != null) throw failure.get();
+        } finally {
+            // Ndërprerja e një thread-i virtual në Java 21 zhbllokon edhe I/O në socket.
+            for (Thread worker : workers) {
+                if (worker != null && worker.isAlive()) worker.interrupt();
+            }
+            for (Thread worker : workers) {
+                if (worker != null && worker.isAlive() && !worker.join(Duration.ofSeconds(2))) {
+                    throw new IOException("Thread-i nuk përfundoi pas ndërprerjes");
+                }
+            }
+        }
     }
 
     private static void testTwoClients(int port, boolean single) throws IOException {
@@ -54,6 +134,39 @@ public class EchoCheck {
         } finally {
             b.setSoTimeout(TIMEOUT_MS);
         }
+    }
+
+    private static void testConcurrentClients(int port, int count) throws IOException, InterruptedException {
+        var connected = new CountDownLatch(count);
+        var replied = new CountDownLatch(count);
+        Check[] clients = new Check[count];
+
+        for (int i = 0; i < count; i++) {
+            int id = i + 1;
+            clients[i] = () -> {
+                try (Socket socket = new Socket()) {
+                    connect(socket, port);
+                    // Fillojmë dërgimin vetëm pasi të jenë lidhur të gjithë.
+                    waitForAll(connected, "Nuk u lidhën të gjithë klientët");
+                    byte[] data = new byte[1024];
+                    Arrays.fill(data, (byte) id);
+                    echo(socket, data);
+
+                    // Një server që punon me radhë do të bllokohej këtu.
+                    waitForAll(replied, "Jo të gjithë klientët morën përgjigje");
+                    // Një përgjigje e dytë provon se lidhja nuk u mbyll pas së parës.
+                    echo(socket, new byte[]{(byte) (id + 32)});
+                    finish(socket);
+                }
+            };
+        }
+        runAndWait(clients);
+    }
+
+    private static void waitForAll(CountDownLatch latch, String message)
+            throws IOException, InterruptedException {
+        latch.countDown();
+        if (!latch.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) throw new IOException(message);
     }
 
     private static void connect(Socket socket, int port) throws IOException {
