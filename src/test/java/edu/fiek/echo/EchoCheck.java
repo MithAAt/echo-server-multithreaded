@@ -45,6 +45,8 @@ public class EchoCheck {
         runTest("Three concurrent clients", () -> testConcurrentClients(port, 3));
         runTest("Ten concurrent clients", () -> testConcurrentClients(port, 10));
         runTest("Large data transfer", () -> testLargeDataTransfer(port));
+        runTest("Idle client", () -> testIdleClient(port));
+        runTest("Client disconnection", () -> testClientDisconnection(port));
 
         System.out.printf("%nTests passed: %d/%d%n", passed, total);
         if (passed != total) System.exit(1);
@@ -74,7 +76,7 @@ public class EchoCheck {
                         check.run();
                     } catch (Throwable error) {
                         // Ruajmë vetëm gabimin e parë, edhe kur dështojnë disa klientë.
-                        String label = checks.length == 1 ? "" : "Klienti " + id + " - ";
+                        String label = checks.length == 1 ? "" : "Thread-i " + id + " - ";
                         String reason = error.getMessage() == null ? error.toString() : error.getMessage();
                         failure.compareAndSet(null, new IOException(label + reason, error));
                     }
@@ -171,14 +173,53 @@ public class EchoCheck {
         if (!latch.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) throw new IOException(message);
     }
 
-    private static void testLargeDataTransfer(int port) throws IOException {
+    private static void testLargeDataTransfer(int port) throws IOException, InterruptedException {
         byte[] data = new byte[100 * 1024];
         // Me të njëjtën farë marrim të njëjtat të dhëna binare në çdo ekzekutim.
         new Random(429).nextBytes(data);
         try (Socket socket = new Socket()) {
             connect(socket, port);
-            echo(socket, data);
+            // Lexojmë paralelisht me dërgimin që të mos mbushen të dy buffer-at TCP.
+            runAndWait(() -> socket.getOutputStream().write(data),
+                    () -> verifyReply(socket, data));
             finish(socket);
+        }
+    }
+
+    private static void testIdleClient(int port) throws IOException, InterruptedException {
+        try (Socket idle = new Socket()) {
+            connect(idle, port);
+            echo(idle, new byte[]{65});
+
+            // Klienti i parë hesht ndërsa tre të tjerët shkëmbejnë të dhëna.
+            testConcurrentClients(port, 3);
+            echo(idle, new byte[]{66});
+            finish(idle);
+        }
+    }
+
+    private static void testClientDisconnection(int port) throws IOException {
+        try (Socket a = new Socket(); Socket b = new Socket()) {
+            connect(a, port);
+            connect(b, port);
+            try (Socket c = new Socket()) {
+                connect(c, port);
+                echo(a, new byte[]{1});
+                echo(b, new byte[]{2});
+                echo(c, new byte[]{3});
+                finish(c);
+            }
+
+            // Pas shkëputjes së C, A dhe B përdorin lidhjet e tyre fillestare.
+            echo(a, new byte[]{11, 12});
+            echo(b, new byte[]{21, 22});
+            try (Socket next = new Socket()) {
+                connect(next, port);
+                echo(next, new byte[]{41, 42});
+                finish(next);
+            }
+            finish(a);
+            finish(b);
         }
     }
 
